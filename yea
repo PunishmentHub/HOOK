@@ -1,0 +1,416 @@
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local LocalPlayer = Players.LocalPlayer
+
+local DUMP_INTERVAL = 10
+local MAX_ARGS_LOGGED = 5
+
+local captured = {}
+local staticMap = {}
+local blocked = {} -- anticheat intercepts logged here
+
+local function fmtArg(v)
+    local t = typeof(v)
+    if t == "Instance" then
+        local ok, path = pcall(function() return v:GetFullName() end)
+        return ok and ("Instance<" .. v.ClassName .. "> @ " .. path) or ("Instance<" .. v.ClassName .. ">")
+    elseif t == "Vector3" then
+        return string.format("Vector3(%.3f, %.3f, %.3f)", v.X, v.Y, v.Z)
+    elseif t == "CFrame" then
+        local p = v.Position
+        return string.format("CFrame(%.3f, %.3f, %.3f)", p.X, p.Y, p.Z)
+    elseif t == "number" then
+        return string.format("number(%.4f)", v)
+    elseif t == "string" then
+        return string.format('string("%s")', #v > 60 and v:sub(1, 60) .. "..." or v)
+    elseif t == "boolean" then
+        return "bool(" .. tostring(v) .. ")"
+    elseif t == "table" then
+        local ok, enc = pcall(function()
+            local parts = {}
+            for k, val in pairs(v) do
+                table.insert(parts, tostring(k) .. "=" .. tostring(val))
+                if #parts >= 4 then break end
+            end
+            return "{" .. table.concat(parts, ", ") .. "}"
+        end)
+        return ok and ("table" .. enc) or "table(?)"
+    elseif t == "EnumItem" then
+        return "Enum." .. tostring(v)
+    elseif t == "nil" then
+        return "nil"
+    else
+        return t .. "(?)"
+    end
+end
+
+local function logFire(remote, method, args)
+    local ok, path = pcall(function() return remote:GetFullName() end)
+    if not ok then return end
+    local class = remote.ClassName
+    if not captured[path] then
+        captured[path] = { class = class, fires = {} }
+    end
+    local argStrs = {}
+    for i = 2, #args do
+        table.insert(argStrs, "[" .. (i - 1) .. "] " .. fmtArg(args[i]))
+    end
+    local sig = table.concat(argStrs, "|")
+    local duplicate = false
+    for _, existing in ipairs(captured[path].fires) do
+        if existing.sig == sig then
+            existing.count = existing.count + 1
+            duplicate = true
+            break
+        end
+    end
+    if not duplicate and #captured[path].fires < MAX_ARGS_LOGGED then
+        table.insert(captured[path].fires, {
+            method = method,
+            args = argStrs,
+            sig = sig,
+            count = 1,
+            time = os.clock()
+        })
+    end
+end
+
+-- anticheat logger
+-- intercepts outgoing fires that look like AC reports or kick triggers
+-- logs them instead of blocking so gameplay stays normal
+local SUSPICIOUS_KEYWORDS = {
+    "kick", "ban", "cheat", "detect", "flag", "report",
+    "anticheat", "ac", "exploit", "hack", "warn", "punish",
+    "sanity", "invalid", "violation", "block"
+}
+
+local function looksLikeAC(path, args)
+    local pathLower = path:lower()
+    for _, kw in ipairs(SUSPICIOUS_KEYWORDS) do
+        if pathLower:find(kw, 1, true) then
+            return true, "path contains keyword: " .. kw
+        end
+    end
+    for _, arg in ipairs(args) do
+        local argLower = tostring(arg):lower()
+        for _, kw in ipairs(SUSPICIOUS_KEYWORDS) do
+            if argLower:find(kw, 1, true) then
+                return true, "arg contains keyword: " .. kw
+            end
+        end
+    end
+    return false, nil
+end
+
+local function logAC(path, method, args, reason)
+    if not blocked[path] then
+        blocked[path] = { hits = 0, reasons = {}, args = {} }
+    end
+    blocked[path].hits = blocked[path].hits + 1
+    if reason and not table.find(blocked[path].reasons, reason) then
+        table.insert(blocked[path].reasons, reason)
+    end
+    local argStrs = {}
+    for i = 2, #args do
+        table.insert(argStrs, fmtArg(args[i]))
+    end
+    local sig = table.concat(argStrs, "|")
+    if not table.find(blocked[path].args, sig) then
+        table.insert(blocked[path].args, sig)
+    end
+end
+
+local hookSuccess = false
+local oldNamecall
+
+local ok = pcall(function()
+    oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(...)
+        local args = {...}
+        local self = args[1]
+        local method = getnamecallmethod()
+
+        if not checkcaller() then
+            if typeof(self) == "Instance" then
+                local class = self.ClassName
+                local isRemote = (class == "RemoteEvent" or class == "UnreliableRemoteEvent")
+                local isFunc = (class == "RemoteFunction")
+
+                if isRemote and (method == "FireServer" or method == "FireAllClients") then
+                    local pathOk, path = pcall(function() return self:GetFullName() end)
+                    if pathOk then
+                        -- check if this looks like an AC fire
+                        local argStrs = {}
+                        for i = 2, #args do table.insert(argStrs, args[i]) end
+                        local suspicious, reason = looksLikeAC(path, argStrs)
+                        if suspicious then
+                            pcall(logAC, path, method, args, reason)
+                        end
+                        -- always log it normally too
+                        pcall(logFire, self, method, args)
+                    end
+                elseif isFunc and method == "InvokeServer" then
+                    local pathOk, path = pcall(function() return self:GetFullName() end)
+                    if pathOk then
+                        local argStrs = {}
+                        for i = 2, #args do table.insert(argStrs, args[i]) end
+                        local suspicious, reason = looksLikeAC(path, argStrs)
+                        if suspicious then
+                            pcall(logAC, path, method, args, reason)
+                        end
+                        pcall(logFire, self, method, args)
+                    end
+                end
+
+                -- also watch incoming: FireClient from server can signal an AC response
+                if isRemote and method == "FireClient" then
+                    local pathOk, path = pcall(function() return self:GetFullName() end)
+                    if pathOk then
+                        local argStrs = {}
+                        for i = 2, #args do table.insert(argStrs, args[i]) end
+                        local suspicious, reason = looksLikeAC(path, argStrs)
+                        if suspicious then
+                            pcall(logAC, path, method, args, reason)
+                        end
+                    end
+                end
+            end
+
+            -- catch LocalPlayer:Kick() calls — game trying to kick us
+            if typeof(self) == "Instance" and self == LocalPlayer and method == "Kick" then
+                local msg = args[2] and tostring(args[2]) or "(no message)"
+                if not blocked["__KICK__"] then blocked["__KICK__"] = { hits = 0, messages = {} } end
+                blocked["__KICK__"].hits = blocked["__KICK__"].hits + 1
+                if not table.find(blocked["__KICK__"].messages, msg) then
+                    table.insert(blocked["__KICK__"].messages, msg)
+                end
+                print("[AC] Kick attempted — message: " .. msg)
+                -- dont return oldNamecall here — suppress the kick
+                return
+            end
+        end
+
+        return oldNamecall(...)
+    end))
+    hookSuccess = true
+end)
+
+if not hookSuccess then
+    pcall(function()
+        local mt = getrawmetatable(game)
+        local old = mt.__namecall
+        setreadonly(mt, false)
+        mt.__namecall = newcclosure(function(...)
+            local args = {...}
+            local self = args[1]
+            local method = getnamecallmethod()
+            if typeof(self) == "Instance" then
+                local class = self.ClassName
+                if class == "RemoteEvent" and method == "FireServer" then
+                    local pathOk, path = pcall(function() return self:GetFullName() end)
+                    if pathOk then
+                        local argStrs = {}
+                        for i = 2, #args do table.insert(argStrs, args[i]) end
+                        local suspicious, reason = looksLikeAC(path, argStrs)
+                        if suspicious then pcall(logAC, path, method, args, reason) end
+                        pcall(logFire, self, method, args)
+                    end
+                elseif class == "RemoteFunction" and method == "InvokeServer" then
+                    pcall(logFire, self, method, args)
+                end
+                if self == LocalPlayer and method == "Kick" then
+                    local msg = args[2] and tostring(args[2]) or "(no message)"
+                    print("[AC] Kick suppressed — message: " .. msg)
+                    return
+                end
+            end
+            return old(...)
+        end)
+        setreadonly(mt, true)
+        hookSuccess = true
+    end)
+end
+
+-- static scan
+local function staticScan()
+    local containers = {
+        game:GetService("Workspace"),
+        game:GetService("ReplicatedStorage"),
+        game:GetService("ReplicatedFirst"),
+        game:GetService("Players"),
+        game:GetService("StarterGui"),
+        game:GetService("StarterPack"),
+    }
+    local targetClasses = {
+        RemoteEvent = true,
+        UnreliableRemoteEvent = true,
+        RemoteFunction = true,
+        BindableEvent = true,
+        BindableFunction = true,
+    }
+    for _, container in ipairs(containers) do
+        pcall(function()
+            for _, obj in ipairs(container:GetDescendants()) do
+                if targetClasses[obj.ClassName] then
+                    local ok2, path = pcall(function() return obj:GetFullName() end)
+                    if ok2 then staticMap[path] = obj.ClassName end
+                end
+            end
+        end)
+    end
+end
+
+local SEP  = string.rep("=", 65)
+local SEP2 = string.rep("-", 65)
+
+local function printStaticMap()
+    print("\n" .. SEP)
+    print("  TPS STREET SOCCER - REMOTE MAP")
+    print("  Time: " .. os.date("%H:%M:%S") .. " | Hook active: " .. tostring(hookSuccess))
+    print(SEP)
+    local grouped = {}
+    for path, class in pairs(staticMap) do
+        if not grouped[class] then grouped[class] = {} end
+        table.insert(grouped[class], path)
+    end
+    local order = {"RemoteEvent","UnreliableRemoteEvent","RemoteFunction","BindableEvent","BindableFunction"}
+    local total = 0
+    for _, class in ipairs(order) do
+        local entries = grouped[class]
+        if entries and #entries > 0 then
+            table.sort(entries)
+            print(string.format("\n  [%s] - %d found", class, #entries))
+            print(SEP2)
+            for _, p in ipairs(entries) do
+                total = total + 1
+                print("    " .. p)
+            end
+        end
+    end
+    print(string.format("\n  Total: %d remotes found", total))
+    print(SEP .. "\n")
+end
+
+local function printLiveDump()
+    local hasFires = false
+    for _ in pairs(captured) do hasFires = true break end
+    if not hasFires then
+        print("[Scanner] Nothing captured yet - play the game (shoot, pass, kick, dive)")
+        return
+    end
+    print("\n" .. SEP)
+    print("  LIVE FIRE DUMP - " .. os.date("%H:%M:%S"))
+    print(SEP)
+    local sorted = {}
+    for path, data in pairs(captured) do
+        local latest = 0
+        for _, f in ipairs(data.fires) do
+            if f.time > latest then latest = f.time end
+        end
+        table.insert(sorted, { path = path, data = data, latest = latest })
+    end
+    table.sort(sorted, function(a, b) return a.latest > b.latest end)
+    for _, entry in ipairs(sorted) do
+        local path, data = entry.path, entry.data
+        print(string.format("\n  [%s] %s", data.class, path))
+        for _, fire in ipairs(data.fires) do
+            print(string.format("    > %s (fired %dx)", fire.method, fire.count))
+            if #fire.args == 0 then
+                print("        no args")
+            else
+                for _, arg in ipairs(fire.args) do
+                    print("        " .. arg)
+                end
+            end
+            local parts = {}
+            for part in path:gmatch("[^.]+") do table.insert(parts, part) end
+            local ref = "game"
+            for i2, part in ipairs(parts) do
+                if i2 == 1 then
+                    ref = 'game:GetService("' .. part .. '")'
+                else
+                    ref = ref .. ':WaitForChild("' .. part .. '")'
+                end
+            end
+            print("    -- copy-paste template:")
+            print("       local remote = " .. ref)
+            if fire.method == "FireServer" then
+                print("       remote:FireServer(")
+            else
+                print("       remote:InvokeServer(")
+            end
+            for _, arg in ipairs(fire.args) do
+                print("         -- " .. arg)
+            end
+            print("       )")
+        end
+    end
+    print("\n" .. SEP .. "\n")
+end
+
+local function printACDump()
+    local hasBlocked = false
+    for _ in pairs(blocked) do hasBlocked = true break end
+    if not hasBlocked then
+        print("[AC] Nothing flagged yet")
+        return
+    end
+    print("\n" .. SEP)
+    print("  ANTICHEAT INTERCEPT LOG - " .. os.date("%H:%M:%S"))
+    print("  These are remotes the game uses to detect or punish you")
+    print(SEP)
+    for path, data in pairs(blocked) do
+        if path == "__KICK__" then
+            print(string.format("\n  [KICK ATTEMPT] - %dx", data.hits))
+            for _, msg in ipairs(data.messages or {}) do
+                print("    message: " .. msg)
+            end
+        else
+            print(string.format("\n  [FLAGGED REMOTE] %s", path))
+            print(string.format("    fired %dx", data.hits))
+            for _, reason in ipairs(data.reasons) do
+                print("    reason: " .. reason)
+            end
+            for _, argSig in ipairs(data.args) do
+                print("    args: " .. argSig)
+            end
+        end
+    end
+    print("\n  --> Avoid firing these remotes manually or mirror their exact args")
+    print(SEP .. "\n")
+end
+
+-- run
+print("[Scanner] Starting up...")
+staticScan()
+printStaticMap()
+
+print("[Known TPS remotes from research]")
+print("  workspace.FE.GK.DiveLeft1 - goalkeeper dive - args: ball, leg")
+print("  workspace.FE.Sound.Miss - miss sound")
+print("  workspace.FE.Sound.Applause - applause sound")
+print("  Ball names: PSoccerBall, TPS")
+print("  ReplicatedStorage.Events.BehaviourObject - RemoteFunction")
+print(SEP2)
+
+if hookSuccess then
+    print("[Scanner] Hook is live - capturing all remote fires")
+else
+    print("[Scanner] Hook failed - static map only, no live capture")
+end
+
+print("[Scanner] Play the game for 60 seconds then dumps auto-fire every 10s")
+print("[Scanner] Or call dumpNow() or acDump() manually\n")
+
+local lastDump = os.clock()
+RunService.Heartbeat:Connect(function()
+    if os.clock() - lastDump >= DUMP_INTERVAL then
+        lastDump = os.clock()
+        printLiveDump()
+        printACDump()
+    end
+end)
+
+getgenv().dumpNow = function() printLiveDump() end
+getgenv().acDump = function() printACDump() end
+
+print("[Scanner] Commands: dumpNow() | acDump()")
